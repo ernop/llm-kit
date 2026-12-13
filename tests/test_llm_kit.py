@@ -1,0 +1,156 @@
+"""Unit tests for llm_kit catalog, pricing, client wire contracts, and sync script."""
+
+from __future__ import annotations
+
+import io
+import json
+import urllib.error
+from decimal import Decimal
+from unittest import mock
+
+import pytest
+
+import llm_kit
+from llm_kit import LlmHttpError, LlmResponseError, complete, default_model, estimate_cost_usd, get_model, list_models
+
+
+def test_catalog_loads_and_resolves_defaults():
+    cat = llm_kit.load_catalog()
+    assert cat.schema_version == 1
+    assert default_model("openai_flagship").id == "gpt-6.3-astra"
+    assert default_model("voice_wei_books").id == "gpt-6.3-astra"
+    assert default_model("fuseki_openai").id == "gpt-6.3-astra"
+    assert default_model("anthropic_everyday").id == "claude-sonnet-5-5"
+
+
+def test_pricing_including_long_context_multiplier():
+    assert estimate_cost_usd("gpt-6.3-astra", 100_000, 100_000) == Decimal("4.80")
+    # Above 272K input tokens: 2x input, 1.5x output
+    assert estimate_cost_usd("gpt-6.3-astra", 300_000, 100_000) == Decimal("10.80")
+    assert estimate_cost_usd("claude-sonnet-5-5", 1_000_000, 1_000_000) == Decimal("12")
+    assert estimate_cost_usd("claude-opus-5-5", 1_000_000, 1_000_000) == Decimal("24")
+    assert estimate_cost_usd("unknown-model", 1000, 1000) is None
+
+
+def test_role_filters():
+    movie_ids = [m.id for m in list_models(role="movie_searcher")]
+    assert "gpt-6.3-astra" in movie_ids
+    assert "claude-sonnet-5-5" in movie_ids
+    matthoom_ids = [m.id for m in list_models(role="matthoom")]
+    assert "gpt-6.3-astra" in matthoom_ids
+    assert "gpt-6-luna" in matthoom_ids
+
+
+class _FakeResponse:
+    def __init__(self, body: dict):
+        self._raw = json.dumps(body).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def test_openai_chat_uses_max_completion_tokens_for_gpt63():
+    captured = {}
+
+    def fake_urlopen(req, timeout=0):
+        captured["url"] = req.full_url
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        return _FakeResponse(
+            {
+                "id": "chatcmpl-123",
+                "model": "gpt-6.3-astra",
+                "choices": [{"finish_reason": "stop", "message": {"content": "hello"}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+            }
+        )
+
+    with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        reply = complete(
+            "gpt-6.3-astra",
+            "Hi",
+            api_key="sk-test-1234567890",
+            system="Be brief.",
+            max_tokens=1024,
+            openai_endpoint="chat",
+        )
+
+    assert captured["url"] == "https://api.openai.com/v1/chat/completions"
+    assert captured["body"]["max_completion_tokens"] == 1024
+    assert "max_tokens" not in captured["body"]
+    assert reply.text == "hello"
+    assert reply.input_tokens == 100
+    assert reply.output_tokens == 50
+    assert reply.cost_usd == Decimal("0.0028")
+
+
+def test_openai_responses_default_sends_reasoning_effort():
+    captured = {}
+
+    def fake_urlopen(req, timeout=0):
+        captured["url"] = req.full_url
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        return _FakeResponse(
+            {
+                "id": "resp-123",
+                "model": "gpt-6.3-astra",
+                "status": "completed",
+                "output_text": "done",
+                "usage": {"input_tokens": 200, "output_tokens": 100},
+            }
+        )
+
+    with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        reply = complete("gpt-6.3-astra", "Hi", api_key="sk-test-1234567890", max_tokens=256)
+
+    assert captured["url"] == "https://api.openai.com/v1/responses"
+    assert captured["body"]["max_output_tokens"] == 256
+    assert captured["body"]["reasoning"] == {"effort": "medium"}
+    assert reply.text == "done"
+
+
+def test_html_error_page_and_secret_redaction():
+    err = urllib.error.HTTPError(
+        url="https://api.openai.com/v1/responses",
+        code=502,
+        msg="Bad Gateway",
+        hdrs=None,
+        fp=io.BytesIO(b"<html><body>502 Bad Gateway sk-proj-secret123456</body></html>"),
+    )
+    with mock.patch("urllib.request.urlopen", side_effect=err):
+        with pytest.raises(LlmHttpError) as exc_info:
+            complete("gpt-6.3-astra", "Hi", api_key="sk-proj-secret123456")
+
+    assert exc_info.value.status == 502
+    assert exc_info.value.error_code == "upstream_html_error"
+    assert "sk-proj-secret123456" not in str(exc_info.value)
+    assert "sk-proj-secret123456" not in exc_info.value.body_snippet
+
+
+def test_anthropic_truncation_raises_response_error():
+    def fake_urlopen(req, timeout=0):
+        return _FakeResponse(
+            {
+                "id": "msg-1",
+                "model": "claude-sonnet-5-5",
+                "stop_reason": "max_tokens",
+                "content": [{"type": "text", "text": "partial"}],
+                "usage": {"input_tokens": 50, "output_tokens": 1024},
+            }
+        )
+
+    with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        with pytest.raises(LlmResponseError) as exc_info:
+            complete("claude-sonnet-5-5", "Hi", api_key="sk-ant-test123456", max_tokens=1024)
+
+    assert exc_info.value.stop_reason == "max_tokens"
+
+
+def test_unknown_model_fails_closed():
+    with pytest.raises(KeyError):
+        get_model("nonexistent-model")
