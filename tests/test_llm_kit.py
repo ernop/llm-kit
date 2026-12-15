@@ -154,3 +154,95 @@ def test_anthropic_truncation_raises_response_error():
 def test_unknown_model_fails_closed():
     with pytest.raises(KeyError):
         get_model("nonexistent-model")
+
+
+def test_resolve_model_by_wire_id_and_miic_key_and_studio_role():
+    assert llm_kit.resolve_model("claude-opus-5-5").label == "Claude Opus 5.5"
+    assert llm_kit.resolve_model("manager-claude-opus-5-5").id == "claude-opus-5-5"
+    assert llm_kit.find_model_by_miic_key("manager-gpt-6.3-astra").id == "gpt-6.3-astra"
+    studio_ids = {m.id for m in list_models(role="overseer_studio")}
+    assert studio_ids == {"gpt-6.3-astra", "claude-opus-5-5", "gemini-4-neon", "grok-4.7"}
+    with pytest.raises(KeyError):
+        llm_kit.resolve_model("manager-unknown")
+
+
+def test_reasoning_extraction_for_openai_anthropic_and_gemini():
+    def fake_openai(req, timeout=0):
+        body = json.loads(req.data.decode("utf-8"))
+        assert body["reasoning"] == {"effort": "high", "summary": "auto"}
+        return _FakeResponse(
+            {
+                "id": "resp-r1",
+                "model": "gpt-6.3-astra",
+                "status": "completed",
+                "output": [
+                    {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Plan step 1"}]},
+                    {"type": "message", "content": [{"type": "output_text", "text": '{"ok":true}'}]},
+                ],
+                "usage": {"input_tokens": 100, "output_tokens": 40},
+            }
+        )
+
+    with mock.patch("urllib.request.urlopen", side_effect=fake_openai):
+        r = complete(
+            "gpt-6.3-astra",
+            "Make json",
+            api_key="sk-test-1234567890",
+            reasoning_effort="high",
+            include_reasoning=True,
+            json_object=True,
+        )
+    assert r.text == '{"ok":true}'
+    assert r.reasoning == "Plan step 1"
+
+    def fake_anthropic(req, timeout=0):
+        return _FakeResponse(
+            {
+                "id": "msg-r2",
+                "model": "claude-opus-5-5",
+                "stop_reason": "end_turn",
+                "content": [
+                    {"type": "thinking", "thinking": "Considering plot arcs"},
+                    {"type": "text", "text": "Result"},
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 20},
+            }
+        )
+
+    with mock.patch("urllib.request.urlopen", side_effect=fake_anthropic):
+        ra = complete("claude-opus-5-5", "Hi", api_key="sk-ant-1234567890")
+    assert ra.text == "Result"
+    assert ra.reasoning == "Considering plot arcs"
+
+    def fake_gemini(req, timeout=0):
+        body = json.loads(req.data.decode("utf-8"))
+        assert body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "high", "includeThoughts": True}
+        return _FakeResponse(
+            {
+                "responseId": "gem-1",
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [
+                                {"text": "Thinking about medium", "thought": True},
+                                {"text": '{"ok":true}'},
+                            ]
+                        },
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 20, "thoughtsTokenCount": 10},
+            }
+        )
+
+    with mock.patch("urllib.request.urlopen", side_effect=fake_gemini):
+        rg = complete(
+            "gemini-4-neon",
+            "Hi",
+            api_key="AIzaTestKey1234567890",
+            include_reasoning=True,
+            json_object=True,
+        )
+    assert rg.text == '{"ok":true}'
+    assert rg.reasoning == "Thinking about medium"
+    assert rg.output_tokens == 30

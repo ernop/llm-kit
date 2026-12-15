@@ -77,6 +77,7 @@ class LlmReply:
     stop_reason: str
     latency_ms: int
     raw: dict[str, Any]
+    reasoning: str = ""
 
 
 def _post_json(
@@ -181,6 +182,19 @@ def _extract_openai_responses_text(data: dict[str, Any]) -> str:
     return "".join(parts)
 
 
+def _extract_openai_responses_reasoning(data: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for item in data.get("output") or []:
+        if not isinstance(item, dict) or item.get("type") != "reasoning":
+            continue
+        for summary in item.get("summary") or []:
+            if isinstance(summary, dict) and isinstance(summary.get("text"), str):
+                text = summary["text"].strip()
+                if text:
+                    parts.append(text)
+    return "\n\n".join(parts)
+
+
 def complete(
     model: str | ModelSpec,
     prompt: str,
@@ -190,6 +204,7 @@ def complete(
     max_tokens: int | None = None,
     json_object: bool = False,
     reasoning_effort: str | None = None,
+    include_reasoning: bool = False,
     openai_endpoint: str | None = None,
     reject_truncated: bool = True,
     timeout: float = 120.0,
@@ -208,6 +223,8 @@ def complete(
     base_headers: dict[str, str] = {"Content-Type": "application/json"}
     if user_agent:
         base_headers["User-Agent"] = user_agent
+
+    reasoning_text = ""
 
     if spec.provider == "openai":
         endpoint = openai_endpoint or spec.openai_endpoint
@@ -254,7 +271,10 @@ def complete(
                 payload["max_output_tokens"] = max_tokens
             effort = reasoning_effort if reasoning_effort is not None else spec.default_effort
             if spec.supports_reasoning and effort:
-                payload["reasoning"] = {"effort": effort}
+                reasoning_cfg: dict[str, Any] = {"effort": effort}
+                if include_reasoning:
+                    reasoning_cfg["summary"] = "auto"
+                payload["reasoning"] = reasoning_cfg
             if json_object:
                 payload["text"] = {"format": {"type": "json_object"}}
             data, elapsed_ms = _post_json(
@@ -272,6 +292,7 @@ def complete(
                         stop_reason=stop_reason,
                     )
             text = _extract_openai_responses_text(data)
+            reasoning_text = _extract_openai_responses_reasoning(data)
             usage = data.get("usage") or {}
             in_tok = int(usage.get("input_tokens") or 0)
             out_tok = int(usage.get("output_tokens") or 0)
@@ -295,6 +316,16 @@ def complete(
             ANTHROPIC_MESSAGES_URL, payload, headers, provider="anthropic", model=spec.id, timeout=timeout
         )
         stop_reason = str(data.get("stop_reason") or "")
+        if stop_reason == "refusal":
+            details = data.get("stop_details") if isinstance(data.get("stop_details"), dict) else {}
+            cat_str = str(details.get("category") or "refusal")
+            expl = str(details.get("explanation") or "").strip()
+            raise LlmResponseError(
+                f"Anthropic ({spec.id}) refused ({cat_str})" + (f": {expl}" if expl else ""),
+                provider="anthropic",
+                model=spec.id,
+                stop_reason=f"refusal:{cat_str}",
+            )
         if reject_truncated and stop_reason == "max_tokens":
             raise LlmResponseError(
                 f"Anthropic ({spec.id}) response cut short (stop_reason=max_tokens)",
@@ -302,10 +333,12 @@ def complete(
                 model=spec.id,
                 stop_reason=stop_reason,
             )
-        text = "".join(
-            block.get("text", "")
-            for block in (data.get("content") or [])
-            if isinstance(block, dict) and block.get("type") == "text"
+        content_blocks = [b for b in (data.get("content") or []) if isinstance(b, dict)]
+        text = "".join(b.get("text", "") for b in content_blocks if b.get("type") == "text")
+        reasoning_text = "\n\n".join(
+            str(b.get("thinking") or "").strip()
+            for b in content_blocks
+            if b.get("type") == "thinking" and str(b.get("thinking") or "").strip()
         )
         usage = data.get("usage") or {}
         in_tok = int(usage.get("input_tokens") or 0)
@@ -323,14 +356,28 @@ def complete(
         effort = reasoning_effort if reasoning_effort is not None else spec.default_effort
         if spec.supports_reasoning and effort:
             payload["reasoning"] = {"effort": effort}
+        if json_object:
+            payload["text"] = {"format": {"type": "json_object"}}
         data, elapsed_ms = _post_json(
             XAI_RESPONSES_URL, payload, headers, provider="xai", model=spec.id, timeout=timeout
         )
+        status = str(data.get("status") or "")
+        stop_reason = status
+        if status == "incomplete":
+            reason = str((data.get("incomplete_details") or {}).get("reason") or "incomplete")
+            stop_reason = reason
+            if reject_truncated:
+                raise LlmResponseError(
+                    f"xAI ({spec.id}) response incomplete ({reason})",
+                    provider="xai",
+                    model=spec.id,
+                    stop_reason=reason,
+                )
         text = _extract_openai_responses_text(data)
+        reasoning_text = _extract_openai_responses_reasoning(data)
         usage = data.get("usage") or {}
         in_tok = int(usage.get("input_tokens") or 0)
         out_tok = int(usage.get("output_tokens") or 0)
-        stop_reason = str(data.get("status") or "")
         model_id = str(data.get("model") or spec.id)
         response_id = str(data.get("id") or "")
 
@@ -344,6 +391,9 @@ def complete(
             gen_cfg["maxOutputTokens"] = max_tokens
         if json_object:
             gen_cfg["responseMimeType"] = "application/json"
+        if include_reasoning and spec.supports_reasoning:
+            effort = (reasoning_effort if reasoning_effort is not None else spec.default_effort) or "high"
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": effort, "includeThoughts": True}
         if gen_cfg:
             payload["generationConfig"] = gen_cfg
         data, elapsed_ms = _post_json(
@@ -361,9 +411,12 @@ def complete(
                 model=spec.id,
                 stop_reason=stop_reason,
             )
-        parts = (cand.get("content") or {}).get("parts") or []
-        text = "".join(
-            p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")
+        parts = [p for p in ((cand.get("content") or {}).get("parts") or []) if isinstance(p, dict)]
+        text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+        reasoning_text = "\n\n".join(
+            str(p.get("text") or "").strip()
+            for p in parts
+            if p.get("thought") and str(p.get("text") or "").strip()
         )
         usage = data.get("usageMetadata") or {}
         in_tok = int(usage.get("promptTokenCount") or 0)
@@ -393,4 +446,5 @@ def complete(
         stop_reason=stop_reason,
         latency_ms=elapsed_ms,
         raw=data,
+        reasoning=reasoning_text,
     )

@@ -126,10 +126,31 @@ def find_model(model_id: str, *, catalog: Catalog | None = None) -> ModelSpec | 
     return cat.by_id.get(model_id)
 
 
+def find_model_by_miic_key(miic_key: str, *, catalog: Catalog | None = None) -> ModelSpec | None:
+    cat = catalog or load_catalog()
+    key = (miic_key or "").strip()
+    if not key:
+        return None
+    for m in cat.models:
+        if m.miic_key == key:
+            return m
+    return None
+
+
 def get_model(model_id: str, *, catalog: Catalog | None = None) -> ModelSpec:
     spec = find_model(model_id, catalog=catalog)
     if spec is None:
         raise KeyError(f"Unknown model_id in llm-kit catalog: {model_id!r}")
+    return spec
+
+
+def resolve_model(identifier: str, *, catalog: Catalog | None = None) -> ModelSpec:
+    """Resolve a canonical wire model ID or miic_key; fail closed on unknown identifiers."""
+    ident = (identifier or "").strip()
+    cat = catalog or load_catalog()
+    spec = find_model(ident, catalog=cat) or find_model_by_miic_key(ident, catalog=cat)
+    if spec is None:
+        raise KeyError(f"Unknown model identifier in llm-kit catalog: {identifier!r}")
     return spec
 
 

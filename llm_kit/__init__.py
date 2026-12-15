@@ -7,9 +7,11 @@ from .catalog import (
     default_model,
     estimate_cost_usd,
     find_model,
+    find_model_by_miic_key,
     get_model,
     list_models,
     load_catalog,
+    resolve_model,
 )
 from .client import (
     LlmError,
@@ -32,8 +34,10 @@ __all__ = [
     "default_model",
     "estimate_cost_usd",
     "find_model",
+    "find_model_by_miic_key",
     "get_model",
     "list_models",
     "load_catalog",
     "redact_secrets",
+    "resolve_model",
 ]
