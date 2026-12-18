@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import re
@@ -15,6 +16,8 @@ from typing import Any
 from .catalog import Catalog, ModelSpec, find_model, load_catalog
 
 logger = logging.getLogger("llm_kit")
+
+_ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp"})
 
 OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
 OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
@@ -195,12 +198,33 @@ def _extract_openai_responses_reasoning(data: dict[str, Any]) -> str:
     return "\n\n".join(parts)
 
 
+def _normalize_images(images: list[tuple[bytes, str]] | None) -> list[tuple[str, str]]:
+    """Validate and base64-encode optional (raw_bytes, mime_type) image inputs (fail-closed)."""
+    if not images:
+        return []
+    encoded: list[tuple[str, str]] = []
+    for idx, entry in enumerate(images):
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            raise ValueError(f"images[{idx}] must be a (bytes, mime_type) tuple")
+        raw_bytes, raw_mime = entry
+        if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) == 0:
+            raise ValueError(f"images[{idx}] payload must be non-empty bytes")
+        mime = str(raw_mime or "").strip().lower()
+        if mime == "image/jpg":
+            mime = "image/jpeg"
+        if mime not in _ALLOWED_IMAGE_MIMES:
+            raise ValueError(f"images[{idx}] unsupported MIME type {raw_mime!r}; expected PNG, JPEG, or WebP")
+        encoded.append((base64.b64encode(bytes(raw_bytes)).decode("ascii"), mime))
+    return encoded
+
+
 def complete(
     model: str | ModelSpec,
     prompt: str,
     *,
     api_key: str,
     system: str = "",
+    images: list[tuple[bytes, str]] | None = None,
     max_tokens: int | None = None,
     json_object: bool = False,
     reasoning_effort: str | None = None,
@@ -211,9 +235,11 @@ def complete(
     user_agent: str | None = None,
     catalog: Catalog | None = None,
 ) -> LlmReply:
-    """Execute one text completion against the model's provider using catalog wire rules."""
+    """Execute one text or multimodal completion against the model's provider using catalog wire rules."""
     if not api_key or not api_key.strip():
         raise ValueError("api_key is required")
+
+    encoded_images = _normalize_images(images)
 
     cat = catalog or load_catalog()
     spec = model if isinstance(model, ModelSpec) else find_model(model, catalog=cat)
@@ -230,10 +256,16 @@ def complete(
         endpoint = openai_endpoint or spec.openai_endpoint
         headers = {**base_headers, "Authorization": f"Bearer {api_key.strip()}"}
         if endpoint == "chat":
-            messages: list[dict[str, str]] = []
+            messages: list[dict[str, Any]] = []
             if system:
                 messages.append({"role": "system", "content": system})
-            messages.append({"role": "user", "content": prompt})
+            if encoded_images:
+                chat_parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+                for b64, mime in encoded_images:
+                    chat_parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+                messages.append({"role": "user", "content": chat_parts})
+            else:
+                messages.append({"role": "user", "content": prompt})
             payload: dict[str, Any] = {"model": spec.id, "messages": messages}
             if max_tokens is not None:
                 if spec.uses_max_completion_tokens:
@@ -264,7 +296,18 @@ def complete(
             model_id = str(data.get("model") or spec.id)
             response_id = str(data.get("id") or "")
         else:
-            payload = {"model": spec.id, "input": prompt}
+            if encoded_images:
+                resp_parts: list[dict[str, Any]] = [{"type": "input_text", "text": prompt}]
+                for b64, mime in encoded_images:
+                    resp_parts.append({
+                        "type": "input_image",
+                        "image_url": f"data:{mime};base64,{b64}",
+                        "detail": "original",
+                    })
+                resp_input: Any = [{"role": "user", "content": resp_parts}]
+            else:
+                resp_input = prompt
+            payload = {"model": spec.id, "input": resp_input}
             if system:
                 payload["instructions"] = system
             if max_tokens is not None:
@@ -305,10 +348,20 @@ def complete(
             "x-api-key": api_key.strip(),
             "anthropic-version": ANTHROPIC_VERSION,
         }
+        if encoded_images:
+            ant_content: Any = [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": mime, "data": b64},
+                }
+                for b64, mime in encoded_images
+            ] + [{"type": "text", "text": prompt}]
+        else:
+            ant_content = prompt
         payload = {
             "model": spec.id,
             "max_tokens": max_tokens or 4096,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": [{"role": "user", "content": ant_content}],
         }
         if system:
             payload["system"] = system
@@ -348,7 +401,19 @@ def complete(
 
     elif spec.provider == "xai":
         headers = {**base_headers, "Authorization": f"Bearer {api_key.strip()}"}
-        payload = {"model": spec.id, "input": prompt, "store": False}
+        if encoded_images:
+            xai_parts: list[dict[str, Any]] = [{"type": "input_text", "text": prompt}]
+            for b64, mime in encoded_images:
+                if mime == "image/webp":
+                    raise ValueError("xAI Responses API accepts PNG or JPEG images, not image/webp")
+                xai_parts.append({
+                    "type": "input_image",
+                    "image_url": f"data:{mime};base64,{b64}",
+                })
+            xai_input: Any = [{"role": "user", "content": xai_parts}]
+        else:
+            xai_input = prompt
+        payload = {"model": spec.id, "input": xai_input, "store": False}
         if system:
             payload["instructions"] = system
         if max_tokens is not None:
@@ -383,7 +448,13 @@ def complete(
 
     elif spec.provider == "google":
         url = GEMINI_URL_TEMPLATE.format(model=spec.id) + f"?key={api_key.strip()}"
-        payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
+        gem_parts: list[dict[str, Any]] = [{"text": prompt}]
+        for b64, mime in encoded_images:
+            gem_parts.append({
+                "inline_data": {"mime_type": mime, "data": b64},
+                "mediaResolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"},
+            })
+        payload = {"contents": [{"role": "user", "parts": gem_parts}]}
         if system:
             payload["systemInstruction"] = {"parts": [{"text": system}]}
         gen_cfg: dict[str, Any] = {}

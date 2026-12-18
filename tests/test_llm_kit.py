@@ -246,3 +246,72 @@ def test_reasoning_extraction_for_openai_anthropic_and_gemini():
     assert rg.text == '{"ok":true}'
     assert rg.reasoning == "Thinking about medium"
     assert rg.output_tokens == 30
+
+
+def test_multimodal_images_across_all_four_providers_and_fail_closed():
+    sample_png = (b"\x89PNG\r\n\x1a\nfake", "image/png")
+
+    def fake_openai(req, timeout=0):
+        body = json.loads(req.data.decode("utf-8"))
+        content = body["input"][0]["content"]
+        assert content[0] == {"type": "input_text", "text": "Review this"}
+        assert content[1]["type"] == "input_image"
+        assert content[1]["detail"] == "original"
+        assert content[1]["image_url"].startswith("data:image/png;base64,")
+        return _FakeResponse({
+            "id": "r-img-1", "model": "gpt-6.3-astra", "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+        })
+
+    with mock.patch("urllib.request.urlopen", side_effect=fake_openai):
+        assert complete("gpt-6.3-astra", "Review this", api_key="sk-test-1234567890", images=[sample_png]).text == "ok"
+
+    def fake_anthropic(req, timeout=0):
+        body = json.loads(req.data.decode("utf-8"))
+        content = body["messages"][0]["content"]
+        assert content[0]["type"] == "image"
+        assert content[0]["source"]["media_type"] == "image/png"
+        assert content[1] == {"type": "text", "text": "Review this"}
+        return _FakeResponse({
+            "id": "m-img-1", "model": "claude-opus-5-5", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+        })
+
+    with mock.patch("urllib.request.urlopen", side_effect=fake_anthropic):
+        assert complete("claude-opus-5-5", "Review this", api_key="sk-ant-1234567890", images=[sample_png]).text == "ok"
+
+    def fake_xai(req, timeout=0):
+        body = json.loads(req.data.decode("utf-8"))
+        content = body["input"][0]["content"]
+        assert content[1]["type"] == "input_image"
+        assert "detail" not in content[1]
+        return _FakeResponse({
+            "id": "x-img-1", "model": "grok-4.7", "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+        })
+
+    with mock.patch("urllib.request.urlopen", side_effect=fake_xai):
+        assert complete("grok-4.7", "Review this", api_key="xai-test-1234567890", images=[sample_png]).text == "ok"
+
+    def fake_gemini(req, timeout=0):
+        body = json.loads(req.data.decode("utf-8"))
+        parts = body["contents"][0]["parts"]
+        assert parts[0] == {"text": "Review this"}
+        assert parts[1]["inline_data"]["mime_type"] == "image/png"
+        assert parts[1]["mediaResolution"] == {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}
+        return _FakeResponse({
+            "responseId": "g-img-1",
+            "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+        })
+
+    with mock.patch("urllib.request.urlopen", side_effect=fake_gemini):
+        assert complete("gemini-4-neon", "Review this", api_key="AIzaTestKey1234567890", images=[sample_png]).text == "ok"
+
+    with pytest.raises(ValueError, match="unsupported MIME"):
+        complete("gemini-4-neon", "Hi", api_key="AIzaTestKey1234567890", images=[(b"abc", "image/gif")])
+    with pytest.raises(ValueError, match="xAI Responses API"):
+        complete("grok-4.7", "Hi", api_key="xai-test-1234567890", images=[(b"abc", "image/webp")])
