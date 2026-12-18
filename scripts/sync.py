@@ -14,6 +14,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PROJ_ROOT = ROOT.parent
 MODELS_JSON = ROOT / "llm_kit" / "models.json"
+CONSUMERS_JSON = ROOT / "consumers.json"
+
+
+def load_consumers(path: Path = CONSUMERS_JSON) -> list[dict]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    consumers = data.get("consumers")
+    if not isinstance(consumers, list) or not consumers:
+        raise ValueError(f"Invalid consumers manifest: {path}")
+    return consumers
 
 
 def render_voice_wei_js(catalog_data: dict) -> str:
@@ -68,6 +77,16 @@ const LlmKitCatalog = (function () {
         return /** @type {Record<string, string>} */ (DATA.defaults)[key] || '';
     }
 
+    /** @param {string} [provider] @param {string} [tier] */
+    function bestTextAgent(provider, tier) {
+        const t = (tier || 'flagship').trim().toLowerCase();
+        if (!provider) {
+            const key = t === 'everyday' ? 'everyday_text_agent' : (t === 'flagship' ? 'best_text_agent' : '');
+            return key ? defaultId(key) : '';
+        }
+        return defaultId(`${provider.trim().toLowerCase()}_${t}`);
+    }
+
     /** @param {string} modelId */
     function supportsReasoning(modelId) {
         const entry = byId(modelId);
@@ -82,6 +101,7 @@ const LlmKitCatalog = (function () {
         byId,
         forRole,
         defaultId,
+        bestTextAgent,
         supportsReasoning
     });
 })();
@@ -96,13 +116,15 @@ if (typeof window !== 'undefined') {
 def build_targets(proj_root: Path) -> list[tuple[Path, str]]:
     raw_json = MODELS_JSON.read_text(encoding="utf-8")
     catalog_data = json.loads(raw_json)
-    return [
-        (proj_root / "voice-wei" / "llm-kit-catalog.js", render_voice_wei_js(catalog_data)),
-        (
-            proj_root / "multi-image-client" / "MultiImageClient" / "TextLLMs" / "llm-kit-models.json",
-            raw_json,
-        ),
-    ]
+    targets: list[tuple[Path, str]] = []
+    for entry in load_consumers():
+        mech = entry.get("mechanism")
+        rel = entry.get("target_path")
+        if mech == "js_bundle":
+            targets.append((proj_root / rel, render_voice_wei_js(catalog_data)))
+        elif mech == "json_copy":
+            targets.append((proj_root / rel, raw_json))
+    return targets
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -111,8 +133,14 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--dry-run", action="store_true", help="Report differences without writing (default).")
     mode.add_argument("--apply", action="store_true", help="Write synced catalog files.")
     mode.add_argument("--check", action="store_true", help="Exit non-zero if any synced file is out of date.")
+    mode.add_argument("--list", action="store_true", help="List all consumers from consumers.json.")
     parser.add_argument("--proj-root", type=Path, default=PROJ_ROOT, help="Parent directory containing sibling repos.")
     args = parser.parse_args(argv)
+
+    if args.list:
+        for entry in load_consumers():
+            print(f"{entry['repo']:20s}  {entry['mechanism']:10s}  {entry['target_path']}  -> {entry['deploy_target']}")
+        return 0
 
     drifted: list[Path] = []
     for dest, expected in build_targets(args.proj_root):

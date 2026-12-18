@@ -161,6 +161,30 @@ def default_model(default_key: str, *, catalog: Catalog | None = None) -> ModelS
     return get_model(cat.defaults[default_key], catalog=cat)
 
 
+def get_best_text_agent(
+    *,
+    provider: str | None = None,
+    tier: str = "flagship",
+    catalog: Catalog | None = None,
+) -> ModelSpec:
+    """Return Ernest's canonical default text model (globally or for a specific provider/tier). Fail closed on unknown keys."""
+    cat = catalog or load_catalog()
+    tier_norm = (tier or "").strip().lower()
+    if provider is None:
+        key_map = {
+            "flagship": "best_text_agent",
+            "everyday": "everyday_text_agent",
+        }
+        if tier_norm not in key_map:
+            raise KeyError(f"Unknown tier {tier!r} for get_best_text_agent; expected one of {sorted(key_map)}")
+        return default_model(key_map[tier_norm], catalog=cat)
+    prov_norm = provider.strip().lower()
+    key = f"{prov_norm}_{tier_norm}"
+    if key not in cat.defaults:
+        raise KeyError(f"No canonical default configured for provider={provider!r}, tier={tier!r} (key={key!r})")
+    return default_model(key, catalog=cat)
+
+
 def list_models(
     *,
     provider: str | None = None,

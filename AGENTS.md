@@ -4,10 +4,11 @@ Single source of truth for cloud LLM model IDs, labels, pricing, wire-contract f
 
 ## Files
 
-- `llm_kit/models.json` — canonical model catalog, defaults, pricing, and role tags.
-- `llm_kit/catalog.py` — catalog loader, role filters, and `Decimal` cost estimation (including >272K long-context multipliers).
+- `llm_kit/models.json` — canonical model catalog, defaults (`best_text_agent`, `everyday_text_agent`, per-provider defaults), pricing, and role tags.
+- `llm_kit/catalog.py` — catalog loader, `get_best_text_agent`, `default_model`, `resolve_model`, role filters, and `Decimal` cost estimation (including >272K long-context multipliers).
 - `llm_kit/client.py` — zero-dependency, fail-closed HTTP client for OpenAI (`/v1/responses` and `/v1/chat/completions` with automatic `max_completion_tokens`), Anthropic (`/v1/messages`), Google Gemini (`generateContent`), and xAI (`/v1/responses`).
-- `scripts/sync.py` — syncs `llm_kit/models.json` into `voice-wei/llm-kit-catalog.js` and `multi-image-client/MultiImageClient/TextLLMs/llm-kit-models.json`.
+- `consumers.json` — machine-readable inventory of all Python and synced consumers, mechanisms, test commands, and deploy targets.
+- `scripts/sync.py` — reads `consumers.json` to sync `llm_kit/models.json` into non-Python consumers (`--dry-run`, `--apply`, `--check`, `--list`).
 
 ## Rules
 

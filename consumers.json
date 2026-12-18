@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-18",
+  "consumers": [
+    {
+      "repo": "voice-wei",
+      "mechanism": "js_bundle",
+      "target_path": "voice-wei/llm-kit-catalog.js",
+      "sync_command": "python3 scripts/sync.py --apply",
+      "test_command": "npm test",
+      "deploy_target": "fuseki.net/voice-wei/ (GitHub Actions on master push)"
+    },
+    {
+      "repo": "multi-image-client",
+      "mechanism": "json_copy",
+      "target_path": "multi-image-client/MultiImageClient/TextLLMs/llm-kit-models.json",
+      "sync_command": "python3 scripts/sync.py --apply",
+      "test_command": "dotnet test",
+      "deploy_target": "PC :5960 + tpbeta"
+    },
+    {
+      "repo": "fuseki4_ai",
+      "mechanism": "python_pkg",
+      "target_path": "fuseki4_ai/ai_comments/providers.py",
+      "sync_command": "pip install -e ~/proj/llm-kit (local) / requirements.txt (deploy)",
+      "test_command": "pytest",
+      "deploy_target": "fuseki.net (GitHub Actions on push)"
+    },
+    {
+      "repo": "movie-searcher",
+      "mechanism": "python_pkg",
+      "target_path": "movie-searcher/main.py",
+      "sync_command": "pip install -e ~/proj/llm-kit (local) / requirements.txt (tvnik)",
+      "test_command": "pytest tests/test_ai_models.py",
+      "deploy_target": "tvnik :8002"
+    },
+    {
+      "repo": "matthoom",
+      "mechanism": "python_pkg",
+      "target_path": "matthoom/core/language_models/catalog.py",
+      "sync_command": "uv sync",
+      "test_command": "uv run pytest",
+      "deploy_target": "PC matthoom.localhost :8004"
+    },
+    {
+      "repo": "mybrowser",
+      "mechanism": "python_pkg",
+      "target_path": "mybrowser/utilities/overseer/overseer/studio.py",
+      "sync_command": "editable local import",
+      "test_command": "python3 -m unittest discover -s utilities/overseer/tests -p 'test_*.py'",
+      "deploy_target": "PC overseer-web.service :8812"
+    }
+  ]
+}

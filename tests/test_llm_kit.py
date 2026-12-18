@@ -315,3 +315,43 @@ def test_multimodal_images_across_all_four_providers_and_fail_closed():
         complete("gemini-4-neon", "Hi", api_key="AIzaTestKey1234567890", images=[(b"abc", "image/gif")])
     with pytest.raises(ValueError, match="xAI Responses API"):
         complete("grok-4.7", "Hi", api_key="xai-test-1234567890", images=[(b"abc", "image/webp")])
+
+
+def test_get_best_text_agent_and_fail_closed():
+    assert llm_kit.get_best_text_agent().id == "gpt-6.3-astra"
+    assert llm_kit.get_best_text_agent(tier="everyday").id == "gpt-6.2-sol"
+    assert llm_kit.get_best_text_agent(provider="anthropic").id == "claude-opus-5-5"
+    assert llm_kit.get_best_text_agent(provider="anthropic", tier="everyday").id == "claude-sonnet-5-5"
+    assert llm_kit.get_best_text_agent(provider="google").id == "gemini-4-neon"
+    assert llm_kit.get_best_text_agent(provider="xai").id == "grok-4.7"
+
+    with pytest.raises(KeyError):
+        llm_kit.get_best_text_agent(tier="bogus")
+    with pytest.raises(KeyError):
+        llm_kit.get_best_text_agent(provider="unknown_vendor")
+
+
+def test_consumers_manifest_and_sync_targets(tmp_path):
+    import sys
+    from pathlib import Path
+
+    scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+    sys.path.insert(0, str(scripts_dir))
+    import sync as sync_mod
+
+    consumers = sync_mod.load_consumers()
+    repos = {c["repo"] for c in consumers}
+    assert {"voice-wei", "multi-image-client", "fuseki4_ai", "movie-searcher", "matthoom", "mybrowser"} <= repos
+    for c in consumers:
+        assert c["mechanism"] in ("js_bundle", "json_copy", "python_pkg")
+        assert c["target_path"] and c["sync_command"] and c["test_command"] and c["deploy_target"]
+
+    # Sync into an isolated temp proj_root: writes both js_bundle and json_copy, then --check passes
+    (tmp_path / "voice-wei").mkdir()
+    (tmp_path / "multi-image-client" / "MultiImageClient" / "TextLLMs").mkdir(parents=True)
+    assert sync_mod.main(["--check", "--proj-root", str(tmp_path)]) == 1
+    assert sync_mod.main(["--apply", "--proj-root", str(tmp_path)]) == 0
+    assert sync_mod.main(["--check", "--proj-root", str(tmp_path)]) == 0
+    js_text = (tmp_path / "voice-wei" / "llm-kit-catalog.js").read_text(encoding="utf-8")
+    assert "bestTextAgent" in js_text
+    assert '"best_text_agent": "gpt-6.3-astra"' in js_text
