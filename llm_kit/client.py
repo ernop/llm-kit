@@ -365,6 +365,17 @@ def complete(
         }
         if system:
             payload["system"] = system
+        effort = reasoning_effort if reasoning_effort is not None else spec.default_effort
+        if spec.supports_reasoning:
+            if effort:
+                if spec.supported_efforts and effort not in spec.supported_efforts:
+                    raise ValueError(
+                        f"Unsupported reasoning_effort {effort!r} for {spec.id}; "
+                        f"expected one of {', '.join(spec.supported_efforts)}"
+                    )
+                payload["output_config"] = {"effort": effort}
+            if include_reasoning:
+                payload["thinking"] = {"type": "adaptive", "display": "summarized"}
         data, elapsed_ms = _post_json(
             ANTHROPIC_MESSAGES_URL, payload, headers, provider="anthropic", model=spec.id, timeout=timeout
         )
@@ -394,7 +405,11 @@ def complete(
             if b.get("type") == "thinking" and str(b.get("thinking") or "").strip()
         )
         usage = data.get("usage") or {}
-        in_tok = int(usage.get("input_tokens") or 0)
+        in_tok = (
+            int(usage.get("input_tokens") or 0)
+            + int(usage.get("cache_creation_input_tokens") or 0)
+            + int(usage.get("cache_read_input_tokens") or 0)
+        )
         out_tok = int(usage.get("output_tokens") or 0)
         model_id = str(data.get("model") or spec.id)
         response_id = str(data.get("id") or "")

@@ -36,6 +36,7 @@ class ModelSpec:
     detail: str
     miic_key: str
     roles: tuple[str, ...]
+    supported_efforts: tuple[str, ...] = ()
 
     def estimate_cost_usd(self, input_tokens: int, output_tokens: int) -> Decimal | None:
         if self.pricing is None:
@@ -94,6 +95,7 @@ def _parse_model(raw: dict[str, Any]) -> ModelSpec:
         detail=str(raw.get("detail", "")),
         miic_key=str(raw.get("miic_key", "")),
         roles=tuple(str(r) for r in (raw.get("roles") or ())),
+        supported_efforts=tuple(str(e) for e in (api.get("supported_efforts") or ())),
     )
 
 

@@ -28,6 +28,7 @@ def test_pricing_including_long_context_multiplier():
     # Above 272K input tokens: 2x input, 1.5x output
     assert estimate_cost_usd("gpt-6.3-astra", 300_000, 100_000) == Decimal("10.80")
     assert estimate_cost_usd("claude-sonnet-5-5", 1_000_000, 1_000_000) == Decimal("12")
+    assert estimate_cost_usd("claude-opus-5-6", 1_000_000, 1_000_000) == Decimal("24")
     assert estimate_cost_usd("claude-opus-5-5", 1_000_000, 1_000_000) == Decimal("24")
     assert estimate_cost_usd("unknown-model", 1000, 1000) is None
 
@@ -157,11 +158,13 @@ def test_unknown_model_fails_closed():
 
 
 def test_resolve_model_by_wire_id_and_miic_key_and_studio_role():
+    assert llm_kit.resolve_model("claude-opus-5-6").label == "Claude Opus 5.6"
+    assert llm_kit.resolve_model("manager-claude-opus-5-6").id == "claude-opus-5-6"
     assert llm_kit.resolve_model("claude-opus-5-5").label == "Claude Opus 5.5"
     assert llm_kit.resolve_model("manager-claude-opus-5-5").id == "claude-opus-5-5"
     assert llm_kit.find_model_by_miic_key("manager-gpt-6.3-astra").id == "gpt-6.3-astra"
     studio_ids = {m.id for m in list_models(role="overseer_studio")}
-    assert studio_ids == {"gpt-6.3-astra", "claude-opus-5-5", "gemini-4-neon", "grok-4.7"}
+    assert studio_ids == {"gpt-6.3-astra", "claude-opus-5-6", "claude-opus-5-5", "gemini-4-neon", "grok-4.7"}
     with pytest.raises(KeyError):
         llm_kit.resolve_model("manager-unknown")
 
@@ -196,10 +199,14 @@ def test_reasoning_extraction_for_openai_anthropic_and_gemini():
     assert r.reasoning == "Plan step 1"
 
     def fake_anthropic(req, timeout=0):
+        body = json.loads(req.data.decode("utf-8"))
+        assert body["output_config"] == {"effort": "xhigh"}
+        assert body["thinking"] == {"type": "adaptive", "display": "summarized"}
+        assert "temperature" not in body
         return _FakeResponse(
             {
                 "id": "msg-r2",
-                "model": "claude-opus-5-5",
+                "model": "claude-opus-5-6",
                 "stop_reason": "end_turn",
                 "content": [
                     {"type": "thinking", "thinking": "Considering plot arcs"},
@@ -210,7 +217,13 @@ def test_reasoning_extraction_for_openai_anthropic_and_gemini():
         )
 
     with mock.patch("urllib.request.urlopen", side_effect=fake_anthropic):
-        ra = complete("claude-opus-5-5", "Hi", api_key="sk-ant-1234567890")
+        ra = complete(
+            "claude-opus-5-6",
+            "Hi",
+            api_key="sk-ant-1234567890",
+            reasoning_effort="xhigh",
+            include_reasoning=True,
+        )
     assert ra.text == "Result"
     assert ra.reasoning == "Considering plot arcs"
 
@@ -320,7 +333,7 @@ def test_multimodal_images_across_all_four_providers_and_fail_closed():
 def test_get_best_text_agent_and_fail_closed():
     assert llm_kit.get_best_text_agent().id == "gpt-6.3-astra"
     assert llm_kit.get_best_text_agent(tier="everyday").id == "gpt-6.2-sol"
-    assert llm_kit.get_best_text_agent(provider="anthropic").id == "claude-opus-5-5"
+    assert llm_kit.get_best_text_agent(provider="anthropic").id == "claude-opus-5-6"
     assert llm_kit.get_best_text_agent(provider="anthropic", tier="everyday").id == "claude-sonnet-5-5"
     assert llm_kit.get_best_text_agent(provider="google").id == "gemini-4-neon"
     assert llm_kit.get_best_text_agent(provider="xai").id == "grok-4.7"
@@ -329,6 +342,40 @@ def test_get_best_text_agent_and_fail_closed():
         llm_kit.get_best_text_agent(tier="bogus")
     with pytest.raises(KeyError):
         llm_kit.get_best_text_agent(provider="unknown_vendor")
+
+
+def test_opus_5_6_wire_defaults_and_invalid_effort_fail_closed():
+    spec = get_model("claude-opus-5-6")
+    assert spec.default_effort == "medium"
+    assert spec.supported_efforts == ("low", "medium", "high", "xhigh", "max")
+    assert spec.max_output_tokens == 128000
+    assert "30 days" in spec.retention
+
+    captured = {}
+
+    def fake_urlopen(req, timeout=0):
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        return _FakeResponse(
+            {
+                "id": "msg-o56",
+                "model": "claude-opus-5-6",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input_tokens": 12, "cache_read_input_tokens": 8, "output_tokens": 5},
+            }
+        )
+
+    with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        reply = complete("claude-opus-5-6", "Ping", api_key="sk-ant-1234567890")
+
+    assert captured["body"]["output_config"] == {"effort": "medium"}
+    assert "thinking" not in captured["body"]
+    assert "temperature" not in captured["body"]
+    assert reply.input_tokens == 20
+    assert reply.output_tokens == 5
+
+    with pytest.raises(ValueError, match="Unsupported reasoning_effort"):
+        complete("claude-opus-5-6", "Ping", api_key="sk-ant-1234567890", reasoning_effort="turbo")
 
 
 def test_consumers_manifest_and_sync_targets(tmp_path):
